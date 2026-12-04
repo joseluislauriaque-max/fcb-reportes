@@ -624,6 +624,11 @@ textarea{resize:none;line-height:1.5}
       <input type="email" id="ad-email" placeholder="correo ya existente" autocapitalize="none" spellcheck="false" style="margin-bottom:8px"/>
       <button class="btn btn-secondary" id="ad-btn" onclick="agregarAdminUI()" style="width:100%"><i class="ti ti-shield-plus"></i>Hacer admin</button>
       <div id="ad-msg" style="font-size:12.5px;margin-top:8px;display:none"></div>
+
+      <div class="sep" style="margin:16px 0"></div>
+      <div style="font-size:12.5px;font-weight:600;color:#0369a1;margin-bottom:6px"><i class="ti ti-users" style="margin-right:4px"></i>Cuentas creadas</div>
+      <p style="font-size:11.5px;color:#8e8e93;margin-bottom:8px;line-height:1.6">Cuentas dadas de alta desde la app. (Las 6 cuentas iniciales no figuran acá; están en la consola de Firebase.)</p>
+      <div id="dir-usuarios-list"></div>
     </div>
 
     <div class="card">
@@ -652,7 +657,7 @@ const db = firebase.firestore();
 const auth = firebase.auth();
 
 // Versión visible de la app (sirve para saber si el celular tomó la última)
-const APP_VERSION = 'v56';
+const APP_VERSION = 'v58';
 try{ document.addEventListener('DOMContentLoaded',()=>{const e=document.getElementById('app-version');if(e)e.textContent=APP_VERSION;}); }catch(e){}
 
 // ── Usuarios y roles ────────────────────────────────────────────────
@@ -845,17 +850,36 @@ function addOperario(){
   const err = document.getElementById('op-err');
   if(!num || !nom){ err.style.display='block'; return; }
   err.style.display = 'none';
+  // Guardado local inmediato (para que se vea al toque) + guardado en la nube (para que se sincronice)
   OPERARIOS[num] = nom;
   document.getElementById('new-op-num').value = '';
   document.getElementById('new-op-nom').value = '';
   buildDatalist();
   renderOperariosAdmin();
+  db.collection('operarios').doc(num).set({num:num, nom:nom})
+    .catch(e=>{ console.error('No se pudo guardar el operario en la nube:',e); alert('No se pudo guardar el operario en la nube (revisá la conexión). Quedó cargado solo en este celular.'); });
 }
 
 function delOperario(num){
   delete OPERARIOS[num];
   buildDatalist();
   renderOperariosAdmin();
+  db.collection('operarios').doc(num).delete()
+    .catch(e=>console.error('No se pudo borrar el operario en la nube:',e));
+}
+
+// Sincroniza el directorio de operarios con la nube (igual que los reportes)
+let _syncOperariosIniciado=false;
+function initOperariosSync(){
+  if(_syncOperariosIniciado)return; _syncOperariosIniciado=true;
+  db.collection('operarios').onSnapshot(s=>{
+    s.forEach(d=>{ const v=d.data()||{}; if(v.nom) OPERARIOS[d.id]=v.nom; });
+    // también saca los que se hayan borrado en otro celular
+    const idsNube=new Set(s.docs.map(d=>d.id));
+    Object.keys(OPERARIOS).forEach(k=>{ if(k!=='922' && !idsNube.has(k)) delete OPERARIOS[k]; });
+    buildDatalist();
+    renderOperariosAdmin();
+  }, e=>console.error('operarios sync:', e));
 }
 
 function renderOperariosAdmin(){
@@ -1108,8 +1132,8 @@ async function entrarApp(user){
   document.getElementById('al-p').value='';
   const se=document.getElementById('sesion-email'); if(se) se.textContent=user.email||'—';
   // Arranca la sincronización con la nube recién ahora (con sesión iniciada)
-  try{ initFirestoreSync(); initVencSync(); }catch(e){ console.error(e); }
-  if(admin) initAdminsSync();
+  try{ initFirestoreSync(); initVencSync(); initOperariosSync(); }catch(e){ console.error(e); }
+  if(admin){ initAdminsSync(); initDirUsuariosSync(); }
 }
 
 // Reacciona a login / logout (se dispara al abrir la app y al cambiar sesión)
@@ -1158,6 +1182,8 @@ async function crearUsuarioNuevo(){
     await a2.createUserWithEmailAndPassword(email, pass);
     await a2.signOut(); // no tocar la sesión del admin
     if(comoAdmin){ try{ await agregarAdmin(email); }catch(e){ console.error('no se pudo marcar admin:',e); } }
+    // Registro el usuario en el directorio para que aparezca en la lista "Cuentas creadas"
+    try{ await db.collection('directorio_usuarios').doc(email.toLowerCase()).set({email:email.toLowerCase(), rol: comoAdmin?'admin':'ingreso de datos', creado:firebase.firestore.FieldValue.serverTimestamp()}); }catch(e){ console.error('no se pudo registrar en directorio:',e); }
     document.getElementById('nu-email').value='';
     document.getElementById('nu-pass').value='';
     document.getElementById('nu-admin').checked=false;
@@ -1167,6 +1193,24 @@ async function crearUsuarioNuevo(){
     if(e.code==='auth/email-already-in-use') t='Ese correo ya tiene una cuenta.';
     mostrar('No se pudo crear: '+t, '#dc2626');
   }finally{ btn.disabled=false; }
+}
+
+// ── Directorio de cuentas creadas desde la app ──────────────────────
+let _dirUsuariosSyncIniciado=false;
+function initDirUsuariosSync(){
+  if(_dirUsuariosSyncIniciado)return; _dirUsuariosSyncIniciado=true;
+  db.collection('directorio_usuarios').onSnapshot(s=>{
+    const cont=document.getElementById('dir-usuarios-list'); if(!cont)return;
+    if(s.empty){ cont.innerHTML='<p style="font-size:12px;color:#8e8e93">Todavía no se crearon cuentas desde la app.</p>'; return; }
+    const filas=s.docs.map(d=>d.data()||{}).sort((a,b)=>(a.email||'').localeCompare(b.email||''));
+    cont.innerHTML=filas.map(u=>{
+      const esAdm=(u.rol==='admin');
+      return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid #f0f0f0">'
+        +'<span style="font-size:13px;color:#1c1c1e;word-break:break-all">'+(u.email||'')+'</span>'
+        +'<span style="font-size:10.5px;font-weight:600;white-space:nowrap;padding:2px 8px;border-radius:10px;'+(esAdm?'background:#ede9fe;color:#6d28d9':'background:#e0f2fe;color:#0369a1')+'">'+(esAdm?'Admin':'Ingreso')+'</span>'
+        +'</div>';
+    }).join('');
+  }, e=>console.error('directorio usuarios sync:', e));
 }
 
 // ── Administradores (lista dinámica en la nube) ─────────────────────
@@ -1325,6 +1369,8 @@ function getMotivosParaMaquina(maq){
     lista=MOTIVOS_CARGADERO_12;
   }else if(maq==='Gemela y Horizontales'){
     lista=MOTIVOS_GEM_HORIZ;
+  }else if(maq==='Gemela'){
+    lista=[{cod:1,desc:'Falla mecánica'},{cod:2,desc:'Falla eléctrica'},{cod:9,desc:'Cambio de filo'}];
   }else if(maq==='Doguera'||maq==='Despuntador de Topes'){
     lista=MOTIVOS.filter(m=>m.cod!==5&&m.cod!==9);
   }else{
